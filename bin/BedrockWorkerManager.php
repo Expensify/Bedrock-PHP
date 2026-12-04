@@ -9,6 +9,7 @@ use Expensify\Bedrock\Exceptions\Jobs\IllegalAction;
 use Expensify\Bedrock\Exceptions\Jobs\RetryableException;
 use Expensify\Bedrock\Jobs;
 use Expensify\Bedrock\LocalDB;
+use Psr\Log\LoggerInterface;
 
 /*
  * BedrockWorkerManager
@@ -436,10 +437,7 @@ try {
                                     // command (but we lost the response).
                                     $logger->info('Failed to FinishJob we probably retried the command on a child job so it is safe to ignore', ['job' => $job, 'exception' => $e]);
                                 } catch (BedrockError $e) {
-                                    if (!$job['retryAfter']) {
-                                        throw $e;
-                                    }
-                                    $logger->info('Could not call finishJob successfully, but job has retryAfter, so not failing the job and letting it be processed again');
+                                    logJobOutcomeError($logger, $job, 'FinishJob', $e);
                                 }
                             } catch (RetryableException $e) {
                                 // Worker had a recoverable failure; retry again later.
@@ -456,6 +454,8 @@ try {
                                     // can happen if we retried the command in a different server
                                     // after the first server actually ran the command (but we lost the response).
                                     $logger->info('Failed to RetryJob we probably retried the command so it is safe to ignore', ['job' => $job, 'exception' => $e]);
+                                } catch (BedrockError $e) {
+                                    logJobOutcomeError($logger, $job, 'RetryJob', $e);
                                 }
                             } catch (Throwable $e) {
                                 $logger->alert('Job failed with errors, exiting.', [
@@ -472,6 +472,8 @@ try {
                                     // can happen if we retried the command in a different server
                                     // after the first server actually ran the command (but we lost the response).
                                     $logger->info('Failed to FailJob we probably retried a repeat command so it is safe to ignore', ['job' => $job, 'exception' => $e]);
+                                } catch (BedrockError $e) {
+                                    logJobOutcomeError($logger, $job, 'FailJob', $e);
                                 }
                             } finally {
                                 if ($enableLoadHandler) {
@@ -517,6 +519,28 @@ try {
 }
 
 $logger->info('Stopped BedrockWorkerManager, will not wait for children');
+
+/**
+ * Logs a Bedrock error that stopped FinishJob, RetryJob, or FailJob from saving the job's outcome. Bedrock only gives a
+ * RUNNING job to another worker when it has retryAfter, so a job without it stays RUNNING until someone requeues it.
+ */
+function logJobOutcomeError(LoggerInterface $logger, array $job, string $method, BedrockError $e): void
+{
+    if ($job['retryAfter']) {
+        $logger->info('Could not save the job outcome, but job has retryAfter, so letting it be processed again', [
+            'name' => $job['name'],
+            'id' => $job['jobID'],
+            'command' => $method,
+            'exception' => $e,
+        ]);
+        return;
+    }
+    $logger->alert("{$job['name']} Job stuck in RUNNING due to a Bedrock error", [
+        'id' => $job['jobID'],
+        'command' => $method,
+        'exception' => $e,
+    ]);
+}
 
 /**
  * Determines whether or not we call GetJob and try to start a new job

@@ -3,7 +3,7 @@
 namespace Expensify\Bedrock;
 
 use Exception;
-use Expensify\Bedrock\Exceptions\CircuitBreakerOpen;
+use Expensify\Bedrock\Exceptions\ConnectionFailure;
 use Expensify\Bedrock\Exceptions\Jobs\DoesNotExist;
 use Expensify\Bedrock\Exceptions\Jobs\GenericError;
 use Expensify\Bedrock\Exceptions\Jobs\IllegalAction;
@@ -426,7 +426,8 @@ class Jobs extends Plugin
 
     /**
      * Runs a Jobs command, and runs it again while Bedrock rejects it without running it. Retrying is safe because Jobs
-     * commands return 555 only before commit, and an open circuit breaker never sends the request. If a retry lands
+     * commands return 555 only before commit, and the client throws ConnectionFailure only when Bedrock did not run the
+     * command, including when the circuit breaker is open and the request is never sent. If a retry lands
      * after an earlier attempt did commit, Bedrock rejects it with IllegalAction or DoesNotExist, which callers already
      * handle. Use only for Jobs commands: commands with postProcess can return 555 after they commit.
      *
@@ -436,14 +437,14 @@ class Jobs extends Plugin
      *
      * @return mixed What $call returns
      *
-     * @throws TimeoutError|CircuitBreakerOpen When Bedrock still rejects the call after the last retry
+     * @throws TimeoutError|ConnectionFailure When Bedrock still rejects the call after the last retry
      */
     public function retryWhileOverloaded(string $method, int $jobID, callable $call, array $delays = self::OVERLOAD_RETRY_DELAYS)
     {
         foreach ($delays as $retry => $delay) {
             try {
                 return $call();
-            } catch (TimeoutError|CircuitBreakerOpen $e) {
+            } catch (TimeoutError|ConnectionFailure $e) {
                 // Jitter the wait so children that failed together do not all retry at once and collide again.
                 $delayMicros = random_int($delay * 500000, $delay * 1500000);
                 $this->client->getLogger()->info("Bedrock did not run $method, retrying it", [

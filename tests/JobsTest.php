@@ -62,6 +62,7 @@ class JobsTest extends TestCase
         return [
             'commit lock timeout' => [new TimeoutError(self::COMMIT_LOCK_TIMEOUT)],
             'circuit breaker open' => [new CircuitBreakerOpen(self::BREAKER_OPEN)],
+            'could not connect to any host' => [new ConnectionFailure('Could not connect to Bedrock hosts or failovers')],
         ];
     }
 
@@ -117,16 +118,14 @@ class JobsTest extends TestCase
     }
 
     /**
-     * Errors the caller already handles reach it unchanged, so the job ends the same way it does without the retry. A
-     * plain ConnectionFailure means the client already tried every host, and IllegalAction means Bedrock ran and
-     * rejected the call.
+     * Errors the caller already handles reach it unchanged, so the job ends the same way it does without the retry.
+     * IllegalAction means Bedrock ran and rejected the call.
      *
      * @return array<string, array{Throwable}>
      */
     public static function errorsThatAreNotRetried(): array
     {
         return [
-            'could not connect to any host' => [new ConnectionFailure('Could not connect to Bedrock hosts or failovers')],
             'job is not running' => [new IllegalAction('Cannot perform `FinishJob` on job 42')],
         ];
     }

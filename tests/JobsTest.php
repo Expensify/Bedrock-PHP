@@ -185,6 +185,43 @@ class JobsTest extends TestCase
         $this->assertSame($sentHeaders[0], $sentHeaders[1], 'The retry sends the same command and headers');
     }
 
+    public function testCheckedRetrySendsOnlyTheAttemptAndEntryChanges(): void
+    {
+        $changes = [
+            ['object' => 'agentProgress', 'key' => 'older-event', 'expectedSHA256' => null, 'value' => ['status' => 'complete']],
+            ['object' => 'agents', 'key' => 'another-event', 'expectedSHA256' => str_repeat('a', 64)],
+        ];
+        $client = $this->createMock(Client::class);
+        $client->method('getStats')->willReturn(new NullStats());
+        $client->expects($this->once())->method('call')
+            ->with(
+                'RetryJobWithDataPatch',
+                ['jobID' => 42, 'jobAttempt' => 'attempt-from-dequeue', 'delay' => 30, 'idempotent' => false],
+                json_encode($changes, JSON_THROW_ON_ERROR),
+            )
+            ->willReturn(['code' => 200]);
+
+        $jobs = new Jobs($client);
+        $this->assertSame(['code' => 200], $jobs->retryJobWithDataPatch(42, 'attempt-from-dequeue', $changes, 30));
+    }
+
+    public function testParksOnlyTheUnchangedJobFromTheSameAttempt(): void
+    {
+        $digest = str_repeat('a', 64);
+        $client = $this->createMock(Client::class);
+        $client->method('getStats')->willReturn(new NullStats());
+        $client->expects($this->once())->method('call')
+            ->with(
+                'RetryJobWithDataPatch',
+                ['jobID' => 42, 'jobAttempt' => 'attempt-from-dequeue', 'delay' => 0, 'idempotent' => false, 'parkIfUnchanged' => $digest],
+                '[]',
+            )
+            ->willReturn(['code' => 200]);
+
+        $jobs = new Jobs($client);
+        $this->assertSame(['code' => 200], $jobs->retryJobWithDataPatch(42, 'attempt-from-dequeue', [], 0, $digest));
+    }
+
     public function testDoesNotRetryAFinishJobThatBedrockRejected(): void
     {
         // Given a FinishJob that Bedrock runs and rejects because the job is not RUNNING

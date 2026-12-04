@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Expensify\Bedrock\Client;
 use Expensify\Bedrock\Exceptions\BedrockError;
 use Expensify\Bedrock\Exceptions\ConnectionFailure;
+use Expensify\Bedrock\Exceptions\Jobs\CheckedRetryException;
 use Expensify\Bedrock\Exceptions\Jobs\DoesNotExist;
 use Expensify\Bedrock\Exceptions\Jobs\IllegalAction;
 use Expensify\Bedrock\Exceptions\Jobs\RetryableException;
@@ -25,7 +26,7 @@ use Psr\Log\LoggerInterface;
  * After N cycle in the loop, we exit
  * If the versionWatchFile modified time changes, we stop processing new jobs and exit after finishing all running jobs.
  *
- * Usage: `Usage: sudo -u user php ./bin/BedrockWorkerManager.php --jobName=<jobName> --workerPath=<workerPath> --maxLoad=<maxLoad> [--maxIterations=<iteration> --versionWatchFile=<file> --writeConsistency=<consistency>  --enableLoadHandler --minSafeJobs=<minSafeJobs> --maxSafeTime=<maxSafeTime> --localJobsDBPath=<localJobsDBPath> --debugThrottle]`
+ * Usage: `Usage: sudo -u user php ./bin/BedrockWorkerManager.php --jobName=<jobName> --workerPath=<workerPath> --maxLoad=<maxLoad> [--maxIterations=<iteration> --versionWatchFile=<file> --writeConsistency=<consistency>  --enableLoadHandler --minSafeJobs=<minSafeJobs> --maxSafeTime=<maxSafeTime> --localJobsDBPath=<localJobsDBPath> --debugThrottle --jobEntryDigestObjects=<comma-separated-object-keys>]`
  */
 
 // Verify it's being started correctly
@@ -42,16 +43,24 @@ $options = getopt('', ['maxLoad::', 'maxIterations::', 'jobName::', 'logger::', 
     'versionWatchFile::', 'writeConsistency::', 'enableLoadHandler', 'minSafeJobs::', 'maxJobsInSingleRun::',
     'maxSafeTime::', 'localJobsDBPath::', 'debugThrottle', 'backoffThreshold::',
     'intervalDurationSeconds::', 'doubleBackoffPreventionIntervalFraction::', 'multiplicativeDecreaseFraction::',
-    'jobsToAddPerSecond::', 'profileChangeThreshold::', ]);
+    'jobsToAddPerSecond::', 'profileChangeThreshold::', 'jobEntryDigestObjects::', ]);
 
 $workerPath = $options['workerPath'] ?? null;
 if (!$workerPath) {
-    echo "Usage: sudo -u user php ./bin/BedrockWorkerManager.php --workerPath=<workerPath> [--jobName=<jobName> --maxLoad=<maxLoad> --maxIterations=<iteration> --writeConsistency=<consistency>  --enableLoadHandler --minSafeJobs=<minSafeJobs> --maxJobsInSingleRun=<maxJobsInSingleRun> --maxSafeTime=<maxSafeTime> --localJobsDBPath=<localJobsDBPath> --debugThrottle]\r\n";
+    echo "Usage: sudo -u user php ./bin/BedrockWorkerManager.php --workerPath=<workerPath> [--jobName=<jobName> --maxLoad=<maxLoad> --maxIterations=<iteration> --writeConsistency=<consistency>  --enableLoadHandler --minSafeJobs=<minSafeJobs> --maxJobsInSingleRun=<maxJobsInSingleRun> --maxSafeTime=<maxSafeTime> --localJobsDBPath=<localJobsDBPath> --debugThrottle --jobEntryDigestObjects=<comma-separated-object-keys>]\r\n";
     exit(1);
 }
 
 // Add defaults
 $jobName = $options['jobName'] ?? '*'; // Process all jobs by default
+$getJobsHeaders = ['getMockedJobs' => true];
+if (isset($options['jobEntryDigestObjects'])) {
+    $objects = $options['jobEntryDigestObjects'];
+    if (!is_string($objects) || $objects === '' || strlen($objects) > 255) {
+        throw new InvalidArgumentException('jobEntryDigestObjects requires one nonempty list up to 255 bytes');
+    }
+    $getJobsHeaders['jobEntryDigestObjects'] = $objects;
+}
 $maxLoad = floatval($options['maxLoad'] ?? 1.0); // Max load of 1.0 by default
 $maxIterations = intval($options['maxIterations'] ?? -1); // Unlimited iterations by default
 $pathToDB = $options['localJobsDBPath'] ?? '/tmp/localJobsDB.sql';
@@ -215,7 +224,7 @@ try {
             // Ready to get a new job
             try {
                 // Query the server for a job
-                $response = $jobs->getJobs($jobName, $jobsToQueue, ['getMockedJobs' => true]);
+                $response = $jobs->getJobs($jobName, $jobsToQueue, $getJobsHeaders);
             } catch (Exception $e) {
                 // Try again in a random amount of time between 1 and 10 seconds
                 $wait = rand(1, 10);
@@ -446,6 +455,27 @@ try {
                                         throw $e;
                                     }
                                     $logger->info('Could not call finishJob successfully, but job has retryAfter, so not failing the job and letting it be processed again');
+                                }
+                            } catch (CheckedRetryException $e) {
+                                $jobID = (int) $job['jobID'];
+                                $attempt = $job['jobAttempt'] ?? null;
+                                if (!is_string($attempt) || $attempt === '') {
+                                    $logger->warning('Cannot retry with checked changes without a saved attempt', ['jobID' => $jobID]);
+
+                                    return;
+                                }
+
+                                try {
+                                    $jobs->retryWhileOverloaded(
+                                        'RetryJobWithDataPatch',
+                                        $jobID,
+                                        fn () => $jobs->retryJobWithDataPatch(
+                                            $jobID, $attempt, $e->getChanges(), $e->getDelay(), $e->getParkIfUnchanged(),
+                                        ),
+                                    );
+                                } catch (Throwable $error) {
+                                    // A lost reply can follow a successful requeue of the job.
+                                    $logger->warning('Could not confirm checked job retry', ['jobID' => $jobID, 'exception' => $error]);
                                 }
                             } catch (RetryableException $e) {
                                 // Worker had a recoverable failure; retry again later.

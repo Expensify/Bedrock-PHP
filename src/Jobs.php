@@ -425,7 +425,7 @@ class Jobs extends Plugin
     }
 
     /**
-     * Requeues the current attempt and applies changes to entries that match their saved values.
+     * Bedrock checks the worker attempt and stored entry digests before it applies changes and requeues the job.
      * A null expectedSHA256 requires the entry to be absent.
      * A move checks the saved source digest and requires an empty destination.
      *

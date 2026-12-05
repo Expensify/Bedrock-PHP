@@ -7,7 +7,7 @@ use Expensify\Bedrock\Exceptions\BedrockError;
 class CheckedRetryException extends BedrockError
 {
     /**
-     * @param list<array{object: string, key: string, expectedSHA256: ?string, value?: mixed}> $changes
+     * @param list<array{object: string, key: string, expectedSHA256: ?string, value?: mixed, moveFrom?: array{object: string, key: string, expectedSHA256: string}}> $changes
      */
     public function __construct(private array $changes, private int $delay = 0, private ?string $parkIfUnchanged = null)
     {
@@ -15,7 +15,7 @@ class CheckedRetryException extends BedrockError
     }
 
     /**
-     * @return list<array{object: string, key: string, expectedSHA256: ?string, value?: mixed}>
+     * @return list<array{object: string, key: string, expectedSHA256: ?string, value?: mixed, moveFrom?: array{object: string, key: string, expectedSHA256: string}}>
      */
     public function getChanges(): array
     {

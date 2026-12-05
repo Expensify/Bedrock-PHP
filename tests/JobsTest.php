@@ -190,6 +190,9 @@ class JobsTest extends TestCase
         $changes = [
             ['object' => 'agentProgress', 'key' => 'older-event', 'expectedSHA256' => null, 'value' => ['status' => 'complete']],
             ['object' => 'agents', 'key' => 'another-event', 'expectedSHA256' => str_repeat('a', 64)],
+            ['object' => 'agentProgress', 'key' => 'held-checkpoint', 'expectedSHA256' => null, 'moveFrom' => [
+                'object' => 'agentProgress', 'key' => 'retry-checkpoint', 'expectedSHA256' => str_repeat('b', 64),
+            ]],
         ];
         $client = $this->createMock(Client::class);
         $client->method('getStats')->willReturn(new NullStats());

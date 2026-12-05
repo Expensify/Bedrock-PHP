@@ -427,8 +427,9 @@ class Jobs extends Plugin
     /**
      * Requeues the current attempt and applies changes to entries that match their saved values.
      * A null expectedSHA256 requires the entry to be absent.
+     * A move checks the saved source digest and requires an empty destination.
      *
-     * @param list<array{object: string, key: string, expectedSHA256: ?string, value?: mixed}> $changes
+     * @param list<array{object: string, key: string, expectedSHA256: ?string, value?: mixed, moveFrom?: array{object: string, key: string, expectedSHA256: string}}> $changes
      */
     public function retryJobWithDataPatch(int $jobID, string $jobAttempt, array $changes, int $delay = 0, ?string $parkIfUnchanged = null): array
     {

@@ -425,6 +425,23 @@ class Jobs extends Plugin
     }
 
     /**
+     * Bedrock checks the worker attempt and stored entry digests before it applies changes and requeues the job.
+     * A null expectedSHA256 requires the entry to be absent.
+     * A move checks the saved source digest and requires an empty destination.
+     *
+     * @param list<array{object: string, key: string, expectedSHA256: ?string, value?: mixed, moveFrom?: array{object: string, key: string, expectedSHA256: string}}> $changes
+     */
+    public function retryJobWithDataPatch(int $jobID, string $jobAttempt, array $changes, int $delay = 0, ?string $parkIfUnchanged = null): array
+    {
+        $headers = ['jobID' => $jobID, 'jobAttempt' => $jobAttempt, 'delay' => $delay, 'idempotent' => false];
+        if ($parkIfUnchanged !== null) {
+            $headers['parkIfUnchanged'] = $parkIfUnchanged;
+        }
+
+        return $this->call('RetryJobWithDataPatch', $headers, json_encode($changes, JSON_THROW_ON_ERROR));
+    }
+
+    /**
      * Runs a Jobs command, and runs it again while Bedrock rejects it without running it. Retrying is safe because Jobs
      * commands return 555 only before commit, and the client throws ConnectionFailure only when Bedrock did not run the
      * command, including when the circuit breaker is open and the request is never sent. If a retry lands

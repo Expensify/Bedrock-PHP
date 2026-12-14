@@ -557,12 +557,16 @@ function logJobOutcomeError(LoggerInterface $logger, array $job, string $method,
 /**
  * Deletes the open rows of jobs whose worker process no longer exists, such as a worker that was killed before it could
  * set `ended`. Checks only rows older than ACTIVE_JOB_MAX_AGE_SECONDS, because the load handler ignores them.
+ *
+ * A worker is a fork of this script, so its command line names this script. A PID whose command line does not is
+ * treated as dead, because the kernel gave the worker's PID to an unrelated process.
  */
 function deleteJobsOfDeadWorkers(LocalDB $localDB, LoggerInterface $logger): void
 {
     $rows = $localDB->readAll('SELECT localJobID, workerPID, jobName FROM localJobs WHERE ended IS NULL AND started < '.(microtime(true) - ACTIVE_JOB_MAX_AGE_SECONDS).';');
     foreach ($rows as [$localJobID, $workerPID, $jobName]) {
-        if (file_exists("/proc/$workerPID")) {
+        $commandLine = @file_get_contents("/proc/$workerPID/cmdline");
+        if ($commandLine !== false && strpos($commandLine, basename(__FILE__)) !== false) {
             continue;
         }
         $logger->info('Deleting the open job of a worker that no longer exists', ['localJobID' => $localJobID, 'workerPID' => $workerPID, 'jobName' => $jobName]);

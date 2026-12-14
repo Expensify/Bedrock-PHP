@@ -257,10 +257,10 @@ try {
             // Check what's running now.
             $runningCounts = [];
             $runningTotal = 0;
-            $running = $localDB->read('SELECT jobName FROM localJobs WHERE ended IS NULL AND started >= '.(microtime(true) - ACTIVE_JOB_MAX_AGE_SECONDS).';');
+            $running = $localDB->readAll('SELECT jobName FROM localJobs WHERE ended IS NULL AND started >= '.(microtime(true) - ACTIVE_JOB_MAX_AGE_SECONDS).';');
             if ($running) {
-                foreach ($running as $job) {
-                    $jobParts = explode('?', $job ?? '');
+                foreach ($running as [$runningJobName]) {
+                    $jobParts = explode('?', $runningJobName ?? '');
                     $runningName = explode('/', $jobParts[0])[1];
                     if (isset($runningCounts[$runningName])) {
                         $runningCounts[$runningName]++;

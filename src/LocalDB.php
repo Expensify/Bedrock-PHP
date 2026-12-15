@@ -7,6 +7,7 @@ namespace Expensify\Bedrock;
 use Exception;
 use Psr\Log\LoggerInterface;
 use SQLite3;
+use SQLite3Result;
 
 /**
  * Class the represents a database on the local server.
@@ -61,28 +62,14 @@ class LocalDB
     }
 
     /**
-     * Runs a read query on a local database.
+     * Runs a read query on a local database and returns its first row.
      *
      * @return array
      */
     public function read(string $query)
     {
-        $result = null;
         $returnValue = [];
-        while (true) {
-            try {
-                $result = $this->handle->query($query);
-                break;
-            } catch (Exception $e) {
-                if ($e->getMessage() === 'database is locked') {
-                    $this->logger->info('Query failed, retrying', ['query' => $query, 'error' => $e->getMessage()]);
-                } else {
-                    $this->logger->info('Query failed, not retrying', ['query' => $query, 'error' => $e->getMessage()]);
-                    throw $e;
-                }
-            }
-        }
-
+        $result = $this->query($query);
         if ($result) {
             $returnValue = $result->fetchArray(SQLITE3_NUM);
         }
@@ -91,14 +78,41 @@ class LocalDB
     }
 
     /**
+     * Runs a read query on a local database and returns every row, each as a numerically indexed array.
+     *
+     * @return array<int, array<int, mixed>>
+     */
+    public function readAll(string $query): array
+    {
+        $result = $this->query($query);
+        $rows = [];
+        if ($result) {
+            while (($row = $result->fetchArray(SQLITE3_NUM)) !== false) {
+                $rows[] = $row;
+            }
+        }
+
+        return $rows;
+    }
+
+    /**
      * Runs a write query on a local database.
      */
     public function write(string $query)
     {
+        $this->query($query);
+    }
+
+    /**
+     * Runs a query, retrying it while the database is locked.
+     *
+     * @return SQLite3Result|bool
+     */
+    private function query(string $query)
+    {
         while (true) {
             try {
-                $this->handle->query($query);
-                break;
+                return $this->handle->query($query);
             } catch (Exception $e) {
                 if ($e->getMessage() === 'database is locked') {
                     $this->logger->info('Query failed, retrying', ['query' => $query, 'error' => $e->getMessage()]);

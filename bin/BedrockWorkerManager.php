@@ -61,6 +61,10 @@ $maxSafeTime = intval($options['maxSafeTime'] ?? 0); // The maximum job time bef
 $debugThrottle = isset($options['debugThrottle']); // Set to true to maintain a debug history
 $enableLoadHandler = isset($options['enableLoadHandler']); // Enables the AIMD load handler
 
+// The load handler counts only open jobs younger than this. An older open job keeps its row until it ends, so the job DB
+// still records which job each worker runs.
+const ACTIVE_JOB_MAX_AGE_SECONDS = 60 * 60;
+
 // The fraction of run time the current batch of jobs needs to be in relation to the previous batch to cause us to
 // back off our target number of jobs.
 $backoffThreshold = floatval($options['backoffThreshold'] ?? 1.1);
@@ -182,7 +186,7 @@ try {
                 break;
             } else {
                 $logger->info('[AIMD] Not enough jobs to queue, waiting 0.5s and trying again.', ['jobsToQueue' => $jobsToQueue, 'target' => $target, 'load' => $load, 'MAX_LOAD' => $maxLoad]);
-                $localDB->write('DELETE FROM localJobs WHERE started < '.(microtime(true) - 60 * 60).' AND ended IS NULL;');
+                deleteJobsOfDeadWorkers($localDB, $logger);
                 $isFirstTry = false;
                 usleep(500000);
             }
@@ -253,10 +257,10 @@ try {
             // Check what's running now.
             $runningCounts = [];
             $runningTotal = 0;
-            $running = $localDB->read('SELECT jobName FROM localJobs WHERE ended IS NULL;');
+            $running = $localDB->readAll('SELECT jobName FROM localJobs WHERE ended IS NULL AND started >= '.(microtime(true) - ACTIVE_JOB_MAX_AGE_SECONDS).';');
             if ($running) {
-                foreach ($running as $job) {
-                    $jobParts = explode('?', $job ?? '');
+                foreach ($running as [$runningJobName]) {
+                    $jobParts = explode('?', $runningJobName ?? '');
                     $runningName = explode('/', $jobParts[0])[1];
                     if (isset($runningCounts[$runningName])) {
                         $runningCounts[$runningName]++;
@@ -551,6 +555,26 @@ function logJobOutcomeError(LoggerInterface $logger, array $job, string $method,
 }
 
 /**
+ * Deletes the open rows of jobs whose worker process no longer exists, such as a worker that was killed before it could
+ * set `ended`. Checks only rows older than ACTIVE_JOB_MAX_AGE_SECONDS, because the load handler ignores them.
+ *
+ * A worker is a fork of this script, so its command line names this script. A PID whose command line does not is
+ * treated as dead, because the kernel gave the worker's PID to an unrelated process.
+ */
+function deleteJobsOfDeadWorkers(LocalDB $localDB, LoggerInterface $logger): void
+{
+    $rows = $localDB->readAll('SELECT localJobID, workerPID, jobName FROM localJobs WHERE ended IS NULL AND started < '.(microtime(true) - ACTIVE_JOB_MAX_AGE_SECONDS).';');
+    foreach ($rows as [$localJobID, $workerPID, $jobName]) {
+        $commandLine = @file_get_contents("/proc/$workerPID/cmdline");
+        if ($commandLine !== false && strpos($commandLine, basename(__FILE__)) !== false) {
+            continue;
+        }
+        $logger->info('Deleting the open job of a worker that no longer exists', ['localJobID' => $localJobID, 'workerPID' => $workerPID, 'jobName' => $jobName]);
+        $localDB->write('DELETE FROM localJobs WHERE localJobID = '.intval($localJobID).';');
+    }
+}
+
+/**
  * Determines whether or not we call GetJob and try to start a new job
  *
  * @return int How many jobs it is safe to queue.
@@ -589,7 +613,7 @@ function getNumberOfJobsToQueue(): int
     $twoIntervalsAgo = $oneIntervalAgo - $intervalDurationSeconds;
 
     // Look up how many jobs are currently in progress.
-    $numActive = intval($localDB->read('SELECT COUNT(*) FROM localJobs WHERE ended IS NULL;')[0]);
+    $numActive = intval($localDB->read('SELECT COUNT(*) FROM localJobs WHERE ended IS NULL AND started >= '.($now - ACTIVE_JOB_MAX_AGE_SECONDS).';')[0]);
 
     // Look up how many jobs we've finished recently.
     $lastIntervalData = $localDB->read('SELECT COUNT(*), AVG(ended - started) FROM localJobs WHERE ended IS NOT NULL AND ended > '.$oneIntervalAgo.';');

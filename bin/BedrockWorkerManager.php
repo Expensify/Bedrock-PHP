@@ -113,11 +113,13 @@ if ($enableLoadHandler) {
         started text NOT NULL,
         ended text,
         workerPID integer NOT NULL,
-        retryAfter text
+        retryAfter text,
+        idempotent integer NOT NULL DEFAULT 0 CHECK (idempotent IN (0, 1))
     );
     CREATE INDEX IF NOT EXISTS localJobsLocalJobID ON localJobs (localJobID);
     PRAGMA journal_mode = WAL;';
     $localDB->write($query);
+    addMissingLocalJobsColumns($localDB);
 }
 
 // If --versionWatch is enabled, begin watching a version file for changes. If the file doesn't exist, create it.
@@ -406,6 +408,9 @@ try {
                         // that we automatically pick up new versions over the
                         // worker without needing to restart the parent.
                         include_once $workerFilename;
+                        if ($enableLoadHandler && isIdempotentWorker($workerName)) {
+                            $localDB->write("UPDATE localJobs SET idempotent = 1 WHERE localJobID = $localJobID;");
+                        }
                         $stats->benchmark('bedrockJob.finish.'.$job['name'], function () use ($workerName, $bedrock, $jobs, $job, $expectedData, $extraParams, $logger, $localDB, $enableLoadHandler, $localJobID, $stats, $jobStartTime) {
                             $worker = new $workerName($bedrock, $job);
 
@@ -552,6 +557,27 @@ function logJobOutcomeError(LoggerInterface $logger, array $job, string $method,
         'command' => $method,
         'exception' => $e,
     ]);
+}
+
+/**
+ * Adds the columns that this version of BWM writes to a localJobs table that an older version created.
+ */
+function addMissingLocalJobsColumns(LocalDB $localDB): void
+{
+    $columnNames = array_column($localDB->readAll('PRAGMA table_info(localJobs);'), 1);
+    if (!in_array('idempotent', $columnNames, true)) {
+        $localDB->write('ALTER TABLE localJobs ADD COLUMN idempotent integer NOT NULL DEFAULT 0 CHECK (idempotent IN (0, 1));');
+    }
+}
+
+/**
+ * Whether the worker class declares `const IDEMPOTENT = true;`. An idempotent job is safe to kill at any point and run
+ * again from the start, with no duplicate side effects from the partial run, so infrastructure such as
+ * gracefulAppStop.sh may kill it and requeue it to drain a host.
+ */
+function isIdempotentWorker(string $workerName): bool
+{
+    return defined("$workerName::IDEMPOTENT") && constant("$workerName::IDEMPOTENT") === true;
 }
 
 /**

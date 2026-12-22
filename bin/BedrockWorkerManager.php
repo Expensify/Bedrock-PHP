@@ -113,11 +113,13 @@ if ($enableLoadHandler) {
         started text NOT NULL,
         ended text,
         workerPID integer NOT NULL,
-        retryAfter text
+        retryAfter text,
+        idempotent integer NOT NULL DEFAULT 0 CHECK (idempotent IN (0, 1))
     );
     CREATE INDEX IF NOT EXISTS localJobsLocalJobID ON localJobs (localJobID);
     PRAGMA journal_mode = WAL;';
     $localDB->write($query);
+    addMissingLocalJobsColumns($localDB);
 }
 
 // If --versionWatch is enabled, begin watching a version file for changes. If the file doesn't exist, create it.
@@ -552,6 +554,17 @@ function logJobOutcomeError(LoggerInterface $logger, array $job, string $method,
         'command' => $method,
         'exception' => $e,
     ]);
+}
+
+/**
+ * Adds the columns that this version of BWM writes to a localJobs table that an older version created.
+ */
+function addMissingLocalJobsColumns(LocalDB $localDB): void
+{
+    $columnNames = array_column($localDB->readAll('PRAGMA table_info(localJobs);'), 1);
+    if (!in_array('idempotent', $columnNames, true)) {
+        $localDB->write('ALTER TABLE localJobs ADD COLUMN idempotent integer NOT NULL DEFAULT 0 CHECK (idempotent IN (0, 1));');
+    }
 }
 
 /**

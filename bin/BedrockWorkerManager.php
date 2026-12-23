@@ -26,6 +26,10 @@ use Psr\Log\LoggerInterface;
  * If the versionWatchFile modified time changes, we stop processing new jobs and exit after finishing all running jobs.
  *
  * Usage: `Usage: sudo -u user php ./bin/BedrockWorkerManager.php --jobName=<jobName> --workerPath=<workerPath> --maxLoad=<maxLoad> [--maxIterations=<iteration> --versionWatchFile=<file> --writeConsistency=<consistency>  --enableLoadHandler --minSafeJobs=<minSafeJobs> --maxSafeTime=<maxSafeTime> --localJobsDBPath=<localJobsDBPath> --debugThrottle]`
+ *
+ * With --gracefulStop, this script instead stops a running BWM and its workers, for use as the service's ExecStop:
+ * `php ./bin/BedrockWorkerManager.php --gracefulStop --mainPID=<pid> [--killAfterSeconds=<seconds> --killGraceSeconds=<seconds> --localJobsDBPath=<localJobsDBPath>]`
+ * See gracefulStop().
  */
 
 // Verify it's being started correctly
@@ -42,10 +46,12 @@ $options = getopt('', ['maxLoad::', 'maxIterations::', 'jobName::', 'logger::', 
     'versionWatchFile::', 'writeConsistency::', 'enableLoadHandler', 'minSafeJobs::', 'maxJobsInSingleRun::',
     'maxSafeTime::', 'localJobsDBPath::', 'debugThrottle', 'backoffThreshold::',
     'intervalDurationSeconds::', 'doubleBackoffPreventionIntervalFraction::', 'multiplicativeDecreaseFraction::',
-    'jobsToAddPerSecond::', 'profileChangeThreshold::', ]);
+    'jobsToAddPerSecond::', 'profileChangeThreshold::', 'gracefulStop', 'mainPID::', 'killAfterSeconds::',
+    'killGraceSeconds::', ]);
 
-$workerPath = $options['workerPath'] ?? null;
-if (!$workerPath) {
+$isGracefulStop = isset($options['gracefulStop']);
+$workerPath = $options['workerPath'] ?? '';
+if (!$workerPath && !$isGracefulStop) {
     echo "Usage: sudo -u user php ./bin/BedrockWorkerManager.php --workerPath=<workerPath> [--jobName=<jobName> --maxLoad=<maxLoad> --maxIterations=<iteration> --writeConsistency=<consistency>  --enableLoadHandler --minSafeJobs=<minSafeJobs> --maxJobsInSingleRun=<maxJobsInSingleRun> --maxSafeTime=<maxSafeTime> --localJobsDBPath=<localJobsDBPath> --debugThrottle]\r\n";
     exit(1);
 }
@@ -101,6 +107,19 @@ $bedrock = Client::getInstance();
 $logger = $bedrock->getLogger();
 $logger->info('Starting BedrockWorkerManager', ['maxIterations' => $maxIterations]);
 $stats = $bedrock->getStats();
+
+if ($isGracefulStop) {
+    gracefulStop(
+        intval($options['mainPID'] ?? 0),
+        $pathToDB,
+        $logger,
+        $stats,
+        new Jobs($bedrock),
+        intval($options['killAfterSeconds'] ?? 300),
+        intval($options['killGraceSeconds'] ?? 30)
+    );
+    exit(0);
+}
 
 // Set up the database for the AIMD load handler.
 $localDB = new LocalDB($pathToDB, $logger, $stats);
@@ -581,22 +600,170 @@ function isIdempotentWorker(string $workerName): bool
 }
 
 /**
+ * Whether the process with this PID runs this script. Each BWM worker is a fork of this script, so its command line names
+ * this script. A PID whose command line does not is treated as dead, because the kernel gave it to an unrelated process.
+ */
+function isBedrockWorkerManagerProcess(int $pid): bool
+{
+    $commandLine = @file_get_contents("/proc/$pid/cmdline");
+    return $commandLine !== false && strpos($commandLine, basename(__FILE__)) !== false;
+}
+
+/**
  * Deletes the open rows of jobs whose worker process no longer exists, such as a worker that was killed before it could
  * set `ended`. Checks only rows older than ACTIVE_JOB_MAX_AGE_SECONDS, because the load handler ignores them.
- *
- * A worker is a fork of this script, so its command line names this script. A PID whose command line does not is
- * treated as dead, because the kernel gave the worker's PID to an unrelated process.
  */
 function deleteJobsOfDeadWorkers(LocalDB $localDB, LoggerInterface $logger): void
 {
     $rows = $localDB->readAll('SELECT localJobID, workerPID, jobName FROM localJobs WHERE ended IS NULL AND started < '.(microtime(true) - ACTIVE_JOB_MAX_AGE_SECONDS).';');
     foreach ($rows as [$localJobID, $workerPID, $jobName]) {
-        $commandLine = @file_get_contents("/proc/$workerPID/cmdline");
-        if ($commandLine !== false && strpos($commandLine, basename(__FILE__)) !== false) {
+        if (isBedrockWorkerManagerProcess(intval($workerPID))) {
             continue;
         }
         $logger->info('Deleting the open job of a worker that no longer exists', ['localJobID' => $localJobID, 'workerPID' => $workerPID, 'jobName' => $jobName]);
         $localDB->write('DELETE FROM localJobs WHERE localJobID = '.intval($localJobID).';');
+    }
+}
+
+/**
+ * Stops a running BWM and waits for its workers, for use as the service's ExecStop. Sends SIGTERM to the BWM at $mainPID
+ * so it starts no new jobs, then waits for its workers to finish. After $killAfterSeconds, sends SIGTERM to each worker
+ * whose job Bedrock can run again, and SIGKILL $killGraceSeconds later: a job with retryAfter, which Bedrock retries, or
+ * an idempotent job, which this requeues. Waits for all other jobs to finish.
+ *
+ * Systemd gives ExecStop an empty $MAINPID when BWM already exited on its own, such as after a change to its version
+ * watch file. That BWM's workers keep running while the next BWM starts, so there is nothing to stop.
+ */
+function gracefulStop(int $mainPID, string $pathToDB, LoggerInterface $logger, $stats, Jobs $jobs, int $killAfterSeconds, int $killGraceSeconds): void
+{
+    if ($mainPID <= 0) {
+        $logger->info('[gracefulStop] BWM already exited, so its workers keep running');
+        return;
+    }
+    if (isBedrockWorkerManagerProcess($mainPID)) {
+        $logger->info('[gracefulStop] Stopping BWM', ['mainPID' => $mainPID]);
+        posix_kill($mainPID, SIGTERM);
+    }
+    if (!file_exists($pathToDB)) {
+        $logger->info('[gracefulStop] No job DB, so BWM ran without --enableLoadHandler and its workers keep running', ['pathToDB' => $pathToDB]);
+        return;
+    }
+
+    // A worker that BWM forked just before it stopped writes its row within milliseconds.
+    sleep(1);
+    $localDB = new LocalDB($pathToDB, $logger, $stats);
+    $localDB->open();
+
+    // Poll the job DB once a second until no worker is running a job. Each pass first requeues the idempotent jobs of
+    // workers that a signal from an earlier pass stopped, so Bedrock does not leave those jobs RUNNING.
+    $startTime = time();
+    $termSent = false;
+    $killSent = false;
+    $killedJobs = [];
+    $lastLogTime = 0;
+
+    // This loop has no time limit or max loops on purpose. It never kills a job that Bedrock cannot run again, and a
+    // killed worker can stay alive, such as in uninterruptible IO. BWM waits for those workers so it never abandons
+    // their jobs, and the service sets TimeoutStopSec=infinity so systemd waits too.
+    while (true) {
+        $liveJobs = getLiveWorkerJobs($localDB);
+        requeueKilledIdempotentJobs($localDB, $jobs, $logger, $killedJobs, $liveJobs);
+        if (!$liveJobs) {
+            break;
+        }
+
+        // Only stop a worker when Bedrock can run its job again. Send SIGTERM first so the worker can exit cleanly,
+        // then SIGKILL after the grace period to stop a worker that ignores SIGTERM. Each signal goes out once.
+        $waitedSeconds = time() - $startTime;
+        $killableJobs = array_filter($liveJobs, function (array $job) {
+            return $job['retryAfter'] !== '' || $job['idempotent'];
+        });
+        if (!$killSent && $waitedSeconds >= $killAfterSeconds + $killGraceSeconds) {
+            signalWorkers($killableJobs, SIGKILL, $logger, $killedJobs);
+            $killSent = true;
+        } elseif (!$termSent && $waitedSeconds >= $killAfterSeconds) {
+            signalWorkers($killableJobs, SIGTERM, $logger, $killedJobs);
+            $termSent = true;
+        }
+
+        // Log the jobs still running every 10 seconds, so a slow stop shows which jobs it waits on.
+        if (time() - $lastLogTime >= 10) {
+            $logger->info('[gracefulStop] Waiting for workers to finish', ['waitedSeconds' => $waitedSeconds, 'jobsByWorkerPID' => $liveJobs]);
+            $lastLogTime = time();
+        }
+        sleep(1);
+    }
+    $localDB->close();
+    $logger->info('[gracefulStop] All workers finished', ['waitedSeconds' => time() - $startTime]);
+}
+
+/**
+ * Returns the current job of each live worker, keyed by worker PID. A worker runs one job, so its newest row is its
+ * current job. Older rows with the same PID belong to a dead worker whose PID the kernel gave to a new worker.
+ *
+ * @return array<int, array{localJobID: int, jobID: int, jobName: string, retryAfter: string, idempotent: bool}>
+ */
+function getLiveWorkerJobs(LocalDB $localDB): array
+{
+    $rows = $localDB->readAll('SELECT workerPID, localJobID, jobID, jobName, retryAfter, idempotent FROM localJobs
+        WHERE ended IS NULL AND localJobID IN (SELECT MAX(localJobID) FROM localJobs GROUP BY workerPID);');
+    $liveJobs = [];
+    foreach ($rows as [$workerPID, $localJobID, $jobID, $jobName, $retryAfter, $idempotent]) {
+        if (isBedrockWorkerManagerProcess(intval($workerPID))) {
+            $liveJobs[intval($workerPID)] = [
+                'localJobID' => intval($localJobID),
+                'jobID' => intval($jobID),
+                'jobName' => (string) $jobName,
+                'retryAfter' => (string) $retryAfter,
+                'idempotent' => intval($idempotent) === 1,
+            ];
+        }
+    }
+    return $liveJobs;
+}
+
+/**
+ * Sends $signal to the worker of each job, and records the jobs in $killedJobs, keyed by worker PID.
+ *
+ * @param array<int, array{localJobID: int, jobID: int, jobName: string, retryAfter: string, idempotent: bool}> $jobsByPID
+ * @param array<int, array{localJobID: int, jobID: int, jobName: string, retryAfter: string, idempotent: bool}> $killedJobs
+ */
+function signalWorkers(array $jobsByPID, int $signal, LoggerInterface $logger, array &$killedJobs): void
+{
+    foreach ($jobsByPID as $workerPID => $job) {
+        $logger->info('[gracefulStop] Stopping worker', ['signal' => $signal, 'workerPID' => $workerPID, 'job' => $job]);
+        posix_kill($workerPID, $signal);
+        $killedJobs[$workerPID] = $job;
+    }
+}
+
+/**
+ * Requeues the idempotent jobs without retryAfter whose killed worker exited without ending the job, so Bedrock runs
+ * them again from the start. Bedrock retries a job with retryAfter on its own.
+ *
+ * @param array<int, array{localJobID: int, jobID: int, jobName: string, retryAfter: string, idempotent: bool}> $killedJobs
+ * @param array<int, array{localJobID: int, jobID: int, jobName: string, retryAfter: string, idempotent: bool}> $liveJobs
+ */
+function requeueKilledIdempotentJobs(LocalDB $localDB, Jobs $jobs, LoggerInterface $logger, array &$killedJobs, array $liveJobs): void
+{
+    foreach ($killedJobs as $workerPID => $job) {
+        if (isset($liveJobs[$workerPID])) {
+            continue;
+        }
+        unset($killedJobs[$workerPID]);
+        if (!$job['idempotent'] || $job['retryAfter'] !== '') {
+            continue;
+        }
+        $row = $localDB->read('SELECT ended FROM localJobs WHERE localJobID = '.$job['localJobID'].';');
+        if (!$row || $row[0] !== null) {
+            continue;
+        }
+        try {
+            $jobs->requeueJobs([$job['jobID']]);
+            $logger->info('[gracefulStop] Requeued killed idempotent job', ['job' => $job]);
+        } catch (Throwable $e) {
+            $logger->alert('[gracefulStop] Failed to requeue killed idempotent job, so it stays RUNNING', ['job' => $job, 'exception' => $e]);
+        }
     }
 }
 

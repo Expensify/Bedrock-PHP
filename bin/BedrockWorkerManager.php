@@ -559,13 +559,13 @@ function logJobOutcomeError(LoggerInterface $logger, array $job, string $method,
 }
 
 /**
- * Whether the worker class declares `const IDEMPOTENT = true;`. An idempotent job is safe to kill at any point and run
- * again from the start, with no duplicate side effects from the partial run, so infrastructure such as
+ * Whether the worker class declares `const IS_IDEMPOTENT = true;`. An idempotent job is safe to kill at any point and
+ * run again from the start, with no duplicate side effects from the partial run, so infrastructure such as
  * gracefulAppStop.sh may kill it and requeue it to drain a host.
  */
 function isIdempotentWorker(string $workerName): bool
 {
-    return defined("$workerName::IDEMPOTENT") && constant("$workerName::IDEMPOTENT") === true;
+    return defined("$workerName::IS_IDEMPOTENT") && constant("$workerName::IS_IDEMPOTENT") === true;
 }
 
 /**

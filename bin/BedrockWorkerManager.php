@@ -645,9 +645,9 @@ function deleteJobsOfDeadWorkers(LocalDB $localDB, LoggerInterface $logger): voi
 
 /**
  * Stops a running BWM and waits for its workers, for use as the service's ExecStop. Sends SIGTERM to the BWM at $mainPID
- * so it starts no new jobs, then waits for its workers to finish. After $killAfterSeconds, sends SIGTERM to each worker
- * whose job Bedrock can run again, and SIGKILL $killGraceSeconds later: a job with retryAfter, which Bedrock retries, or
- * an idempotent job, which this requeues. Waits for all other jobs to finish.
+ * so it starts no new jobs, then waits for it to exit and for its workers to finish. After $killAfterSeconds, sends
+ * SIGTERM to each worker whose job Bedrock can run again, and SIGKILL $killGraceSeconds later: a job with retryAfter,
+ * which Bedrock retries, or an idempotent job, which this requeues. Waits for all other jobs to finish.
  *
  * Systemd gives ExecStop an empty $MAINPID when BWM already exited on its own, such as after a change to its version
  * watch file. That BWM's workers keep running while the next BWM starts, so there is nothing to stop.
@@ -672,8 +672,9 @@ function gracefulStop(int $mainPID, string $pathToDB, LoggerInterface $logger, $
     $localDB = new LocalDB($pathToDB, $logger, $stats);
     $localDB->open();
 
-    // Poll the job DB once a second until no worker is running a job. Each pass first requeues the idempotent jobs of
-    // workers that a signal from an earlier pass stopped, so Bedrock does not leave those jobs RUNNING.
+    // Poll the job DB once a second until BWM exited and no worker is running a job. BWM forks the jobs of its last
+    // GetJobs before it exits, so this waits for BWM to see those workers too. Each pass first requeues the idempotent
+    // jobs of workers that a signal from an earlier pass stopped, so Bedrock does not leave those jobs RUNNING.
     $startTime = time();
     $termSent = false;
     $killSent = false;
@@ -686,7 +687,8 @@ function gracefulStop(int $mainPID, string $pathToDB, LoggerInterface $logger, $
     while (true) {
         $liveJobs = getLiveWorkerJobs($localDB);
         requeueKilledIdempotentJobs($localDB, $jobs, $logger, $killedJobs, $liveJobs);
-        if (!$liveJobs) {
+        $isBedrockWorkerManagerRunning = isBedrockWorkerManagerProcess($mainPID);
+        if (!$liveJobs && !$isBedrockWorkerManagerRunning) {
             break;
         }
 
@@ -706,7 +708,7 @@ function gracefulStop(int $mainPID, string $pathToDB, LoggerInterface $logger, $
 
         // Log the jobs still running every 10 seconds, so a slow stop shows which jobs it waits on.
         if (time() - $lastLogTime >= 10) {
-            $logger->info('[gracefulStop] Waiting for workers to finish', ['waitedSeconds' => $waitedSeconds, 'jobsByWorkerPID' => $liveJobs]);
+            $logger->info('[gracefulStop] Waiting for BWM to exit and workers to finish', ['waitedSeconds' => $waitedSeconds, 'isBedrockWorkerManagerRunning' => $isBedrockWorkerManagerRunning, 'jobsByWorkerPID' => $liveJobs]);
             $lastLogTime = time();
         }
         sleep(1);

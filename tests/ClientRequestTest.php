@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Expensify\Bedrock\Tests;
 
 use Expensify\Bedrock\Client;
+use Expensify\Bedrock\DB;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\BackupStaticProperties;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -65,5 +66,25 @@ final class ClientRequestTest extends TestCase
         $this->assertContains('X-Test: a:\nb', $lines);
         $this->assertSame('Content-Length: 4', end($lines));
         $this->assertSame('body', $body);
+    }
+
+    public function testDBRunOnlySetsTheRowIDOptionWhenDisabled(): void
+    {
+        // Given a DB client connected to the test socket
+        $db = new DB($this->client);
+        $query = 'INSERT OR IGNORE INTO cache DEFAULT VALUES';
+
+        // When a caller uses the default options
+        $db->run($query, true);
+
+        // Then the request uses the server default for row IDs
+        $this->assertStringNotContainsString('ReturnLastInsertRowID:', socket_read($this->peer, Client::PACKET_LENGTH));
+
+        // When a caller opts out of receiving a row ID
+        socket_write($this->peer, "200 OK\r\nContent-Length: 0\r\n\r\n");
+        $db->run($query, true, returnLastInsertRowID: false);
+
+        // Then the option reaches Bedrock as a false header
+        $this->assertStringContainsString("\r\nReturnLastInsertRowID: false\r\n", socket_read($this->peer, Client::PACKET_LENGTH));
     }
 }

@@ -27,8 +27,15 @@ use Psr\Log\LoggerInterface;
  *
  * Usage: `Usage: sudo -u user php ./bin/BedrockWorkerManager.php --jobName=<jobName> --workerPath=<workerPath> --maxLoad=<maxLoad> [--maxIterations=<iteration> --versionWatchFile=<file> --writeConsistency=<consistency>  --enableLoadHandler --minSafeJobs=<minSafeJobs> --maxSafeTime=<maxSafeTime> --localJobsDBPath=<localJobsDBPath> --debugThrottle]`
  *
- * With --gracefulStop, this script instead stops a running BWM and its workers, for use as the service's ExecStop:
- * `php ./bin/BedrockWorkerManager.php --gracefulStop --mainPID=<pid> [--killAfterSeconds=<seconds> --killGraceSeconds=<seconds> --localJobsDBPath=<localJobsDBPath>]`
+ * If BWM receives SIGTERM, it stops processing new jobs and exits without waiting for its workers.
+ *
+ * With --gracefulStop, this script instead stops a running BWM and waits for its workers, for use as the service's
+ * ExecStop: `php ./bin/BedrockWorkerManager.php --gracefulStop --mainPID=<pid> [--killAfterSeconds=<seconds> --killGraceSeconds=<seconds> --localJobsDBPath=<localJobsDBPath>]`
+ *   --mainPID           The PID of the BWM to stop. The service passes systemd's $MAINPID, which is empty when BWM
+ *                       already exited on its own.
+ *   --killAfterSeconds  How long to wait before sending SIGTERM to the workers of jobs that Bedrock can run again.
+ *                       Default 300.
+ *   --killGraceSeconds  How long to wait after that SIGTERM before sending SIGKILL. Default 30.
  * See gracefulStop().
  */
 
@@ -53,6 +60,7 @@ $isGracefulStop = isset($options['gracefulStop']);
 $workerPath = $options['workerPath'] ?? '';
 if (!$workerPath && !$isGracefulStop) {
     echo "Usage: sudo -u user php ./bin/BedrockWorkerManager.php --workerPath=<workerPath> [--jobName=<jobName> --maxLoad=<maxLoad> --maxIterations=<iteration> --writeConsistency=<consistency>  --enableLoadHandler --minSafeJobs=<minSafeJobs> --maxJobsInSingleRun=<maxJobsInSingleRun> --maxSafeTime=<maxSafeTime> --localJobsDBPath=<localJobsDBPath> --debugThrottle]\r\n";
+    echo "   or: php ./bin/BedrockWorkerManager.php --gracefulStop --mainPID=<pid> [--killAfterSeconds=<seconds> --killGraceSeconds=<seconds> --localJobsDBPath=<localJobsDBPath>]\r\n";
     exit(1);
 }
 
@@ -619,7 +627,8 @@ function isIdempotentWorker(string $workerName): bool
 
 /**
  * Whether the process with this PID runs this script. Each BWM worker is a fork of this script, so its command line names
- * this script. A PID whose command line does not is treated as dead, because the kernel gave it to an unrelated process.
+ * this script. After a worker exits, the kernel can give its PID to a new, unrelated process, so this treats a PID whose
+ * command line does not name this script as an exited worker.
  */
 function isBedrockWorkerManagerProcess(int $pid): bool
 {

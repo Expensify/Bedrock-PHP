@@ -647,7 +647,8 @@ function deleteJobsOfDeadWorkers(LocalDB $localDB, LoggerInterface $logger): voi
  * Stops a running BWM and waits for its workers, for use as the service's ExecStop. Sends SIGTERM to the BWM at $mainPID
  * so it starts no new jobs, then waits for it to exit and for its workers to finish. After $killAfterSeconds, sends
  * SIGTERM to each worker whose job Bedrock can run again, and SIGKILL $killGraceSeconds later: a job with retryAfter,
- * which Bedrock retries, or an idempotent job, which this requeues. Waits for all other jobs to finish.
+ * which Bedrock retries, or an idempotent job, which this requeues. Waits for all other jobs to finish. Deletes the
+ * open rows of the killed jobs, so the next BWM does not count them as running.
  *
  * Systemd gives ExecStop an empty $MAINPID when BWM already exited on its own, such as after a change to its version
  * watch file. That BWM's workers keep running while the next BWM starts, so there is nothing to stop.
@@ -673,8 +674,8 @@ function gracefulStop(int $mainPID, string $pathToDB, LoggerInterface $logger, $
     $localDB->open();
 
     // Poll the job DB once a second until BWM exited and no worker is running a job. BWM forks the jobs of its last
-    // GetJobs before it exits, so this waits for BWM to see those workers too. Each pass first requeues the idempotent
-    // jobs of workers that a signal from an earlier pass stopped, so Bedrock does not leave those jobs RUNNING.
+    // GetJobs before it exits, so this waits for BWM to see those workers too. Each pass first cleans up the jobs of
+    // workers that a signal from an earlier pass stopped.
     $startTime = time();
     $termSent = false;
     $killSent = false;
@@ -686,7 +687,7 @@ function gracefulStop(int $mainPID, string $pathToDB, LoggerInterface $logger, $
     // their jobs, and the service sets TimeoutStopSec=infinity so systemd waits too.
     while (true) {
         $liveJobs = getLiveWorkerJobs($localDB);
-        requeueKilledIdempotentJobs($localDB, $jobs, $logger, $killedJobs, $liveJobs);
+        cleanUpKilledJobs($localDB, $jobs, $logger, $killedJobs, $liveJobs);
         $isBedrockWorkerManagerRunning = isBedrockWorkerManagerProcess($mainPID);
         if (!$liveJobs && !$isBedrockWorkerManagerRunning) {
             break;
@@ -758,32 +759,34 @@ function signalWorkers(array $jobsByPID, int $signal, LoggerInterface $logger, a
 }
 
 /**
- * Requeues the idempotent jobs without retryAfter whose killed worker exited without ending the job, so Bedrock runs
- * them again from the start. Bedrock retries a job with retryAfter on its own.
+ * Cleans up the jobs whose killed worker exited without ending the job. Requeues the idempotent jobs without retryAfter,
+ * so Bedrock runs them again from the start; Bedrock retries a job with retryAfter on its own. Deletes the open row of
+ * each of those jobs, because the load handler of the next BWM counts an open row as a running job.
  *
  * @param array<int, array{localJobID: int, jobID: int, jobName: string, retryAfter: string, idempotent: bool}> $killedJobs
  * @param array<int, array{localJobID: int, jobID: int, jobName: string, retryAfter: string, idempotent: bool}> $liveJobs
  */
-function requeueKilledIdempotentJobs(LocalDB $localDB, Jobs $jobs, LoggerInterface $logger, array &$killedJobs, array $liveJobs): void
+function cleanUpKilledJobs(LocalDB $localDB, Jobs $jobs, LoggerInterface $logger, array &$killedJobs, array $liveJobs): void
 {
     foreach ($killedJobs as $workerPID => $job) {
         if (isset($liveJobs[$workerPID])) {
             continue;
         }
         unset($killedJobs[$workerPID]);
-        if (!$job['idempotent'] || $job['retryAfter'] !== '') {
-            continue;
-        }
         $row = $localDB->read('SELECT ended FROM localJobs WHERE localJobID = '.$job['localJobID'].';');
         if (!$row || $row[0] !== null) {
             continue;
         }
-        try {
-            $jobs->requeueJobs([$job['jobID']]);
-            $logger->info('[gracefulStop] Requeued killed idempotent job', ['job' => $job]);
-        } catch (Throwable $e) {
-            $logger->alert('[gracefulStop] Failed to requeue killed idempotent job, so it stays RUNNING', ['job' => $job, 'exception' => $e]);
+        if ($job['idempotent'] && $job['retryAfter'] === '') {
+            try {
+                $jobs->requeueJobs([$job['jobID']]);
+                $logger->info('[gracefulStop] Requeued killed idempotent job', ['job' => $job]);
+            } catch (Throwable $e) {
+                $logger->alert('[gracefulStop] Failed to requeue killed idempotent job, so it stays RUNNING', ['job' => $job, 'exception' => $e]);
+            }
         }
+        $localDB->write('DELETE FROM localJobs WHERE localJobID = '.$job['localJobID'].';');
+        $logger->info('[gracefulStop] Deleted the open row of killed job', ['job' => $job]);
     }
 }
 

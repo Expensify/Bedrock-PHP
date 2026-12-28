@@ -148,6 +148,14 @@ if ($versionWatchFile && !file_exists($versionWatchFile)) {
 }
 $versionWatchFileTimestamp = $versionWatchFile && file_exists($versionWatchFile) ? filemtime($versionWatchFile) : false;
 
+// On SIGTERM, stop processing new jobs at the next check of the version watch file. Without a handler, SIGTERM kills
+// BWM at once, which can leave jobs that GetJobs returned RUNNING with no worker.
+$isStopRequested = false;
+pcntl_async_signals(true);
+pcntl_signal(SIGTERM, function () use (&$isStopRequested) {
+    $isStopRequested = true;
+});
+
 // Wrap everything in a general exception handler so we can handle error
 // conditions as gracefully as possible.
 try {
@@ -184,6 +192,10 @@ try {
                 throw new Exception('are you in a chroot?  If so, please make sure /proc is mounted correctly');
             }
 
+            if ($isStopRequested) {
+                $logger->info('Received SIGTERM, stop processing new jobs');
+                break 2;
+            }
             if ($versionWatchFile && checkVersionFile($versionWatchFile, $versionWatchFileTimestamp, $stats)) {
                 $logger->info('Version watch file changed, stop processing new jobs');
 
@@ -221,6 +233,10 @@ try {
         // Poll the server until we successfully get a job
         $response = null;
         while (!$response) {
+            if ($isStopRequested) {
+                $logger->info('Received SIGTERM, stop processing new jobs');
+                break 2;
+            }
             if ($versionWatchFile && checkVersionFile($versionWatchFile, $versionWatchFileTimestamp, $stats)) {
                 $logger->info('Version watch file changed, stop processing new jobs');
 
@@ -375,8 +391,10 @@ try {
                         $errorMessage = pcntl_strerror(pcntl_get_last_error());
                         throw new Exception("Unable to fork because '$errorMessage', aborting.");
                     } elseif ($pid == 0) {
-                        // We are the child process. Restore the signal handler for SIGCHLD to its default behavior.
+                        // We are the child process. Restore the signal handlers for SIGCHLD and SIGTERM to their
+                        // default behavior, so SIGTERM stops the worker.
                         pcntl_signal(SIGCHLD, SIG_DFL);
+                        pcntl_signal(SIGTERM, SIG_DFL);
 
                         // Get a new localDB handle
                         $localDB = new LocalDB($pathToDB, $logger, $stats);
